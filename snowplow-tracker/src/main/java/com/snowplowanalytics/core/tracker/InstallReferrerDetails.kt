@@ -21,6 +21,7 @@ import com.android.installreferrer.api.InstallReferrerClient.InstallReferrerResp
 import com.android.installreferrer.api.ReferrerDetails
 import com.snowplowanalytics.core.utils.Util
 import com.snowplowanalytics.snowplow.payload.SelfDescribingJson
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Entity tracked along with the `application_install` event to give information about the Play Store referrer.
@@ -57,6 +58,10 @@ class InstallReferrerDetails(
             }
 
             val referrerClient = InstallReferrerClient.newBuilder(context).build()
+            val connection = ReferrerConnection(
+                endConnection = { referrerClient.endConnection() },
+                callback = callback
+            )
             referrerClient.startConnection(object : InstallReferrerStateListener {
 
                 override fun onInstallReferrerSetupFinished(responseCode: Int) {
@@ -71,13 +76,13 @@ class InstallReferrerDetails(
                                     installBeginTimestamp = response.installBeginTimestampSeconds,
                                     googlePlayInstantParam = response.googlePlayInstantParam
                                 )
-                                callback(referrer)
+                                connection.finish(referrer)
                             } catch (_: RemoteException) {
                                 Logger.d(TAG, "Install referrer API remote exception.")
-                                callback(null)
+                                connection.finish(null)
                             } catch (_: NoSuchMethodError) {
                                 Logger.d(TAG, "Upgrade InstallReferrer package to v1.1 or higher to add the install referrer details entity.")
-                                callback(null)
+                                connection.finish(null)
                             }
                         }
                         InstallReferrerResponse.FEATURE_NOT_SUPPORTED -> {
@@ -85,14 +90,14 @@ class InstallReferrerDetails(
                                 TAG,
                                 "Install referrer API not available on the current Play Store app."
                             )
-                            callback(null)
+                            connection.finish(null)
                         }
                         InstallReferrerResponse.SERVICE_UNAVAILABLE -> {
                             Logger.d(
                                 TAG,
                                 "Install referrer API connection couldn't be established."
                             )
-                            callback(null)
+                            connection.finish(null)
                         }
                     }
                 }
@@ -110,5 +115,36 @@ class InstallReferrerDetails(
             }
             return false
         }
+    }
+}
+
+/**
+ * Delivers the install referrer result to the callback at most once and ends the Play Store connection.
+ *
+ * The Play Store service connection is re-established automatically by Android when the Play Store
+ * process restarts, which calls `onInstallReferrerSetupFinished` again. Without this guard, each
+ * reconnect would track another `application_install` event.
+ */
+internal class ReferrerConnection(
+    private val endConnection: () -> Unit,
+    private val callback: (installReferrer: InstallReferrerDetails?) -> Unit
+) {
+    private val finished = AtomicBoolean(false)
+
+    fun finish(referrer: InstallReferrerDetails?) {
+        if (!finished.compareAndSet(false, true)) {
+            Logger.d(TAG, "Install referrer result already delivered, ignoring repeated callback.")
+            return
+        }
+        try {
+            endConnection()
+        } catch (e: Exception) {
+            Logger.d(TAG, "Failed to end install referrer connection: ${e.message}")
+        }
+        callback(referrer)
+    }
+
+    companion object {
+        private val TAG = ReferrerConnection::class.java.simpleName
     }
 }

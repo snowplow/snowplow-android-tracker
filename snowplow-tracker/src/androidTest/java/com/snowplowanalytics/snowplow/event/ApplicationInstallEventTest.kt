@@ -17,6 +17,8 @@ import androidx.preference.PreferenceManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.snowplowanalytics.core.emitter.Executor
+import com.snowplowanalytics.core.tracker.InstallReferrerDetails
+import com.snowplowanalytics.core.tracker.ReferrerConnection
 import com.snowplowanalytics.snowplow.Snowplow.createTracker
 import com.snowplowanalytics.snowplow.configuration.*
 import com.snowplowanalytics.snowplow.controller.TrackerController
@@ -82,6 +84,44 @@ class ApplicationInstallEventTest {
 
         // check if event was tracked
         Assert.assertFalse(eventTracked)
+    }
+
+    @Test
+    fun testReferrerConnectionDeliversResultOnlyOnce() {
+        // the Play Store reconnects the service after its process restarts,
+        // which calls onInstallReferrerSetupFinished again
+        var callbackCount = 0
+        var endConnectionCount = 0
+        val delivered = mutableListOf<InstallReferrerDetails?>()
+        val connection = ReferrerConnection(
+            endConnection = { endConnectionCount++ },
+            callback = { referrer ->
+                callbackCount++
+                delivered.add(referrer)
+            }
+        )
+        val referrer = InstallReferrerDetails("utm_source=test", 1, 2, false)
+
+        connection.finish(referrer)
+        connection.finish(referrer)
+        connection.finish(null)
+
+        Assert.assertEquals(1, callbackCount)
+        Assert.assertEquals(1, endConnectionCount)
+        Assert.assertSame(referrer, delivered.single())
+    }
+
+    @Test
+    fun testReferrerConnectionDeliversResultWhenEndConnectionFails() {
+        var callbackCount = 0
+        val connection = ReferrerConnection(
+            endConnection = { throw IllegalStateException("not connected") },
+            callback = { callbackCount++ }
+        )
+
+        connection.finish(null)
+
+        Assert.assertEquals(1, callbackCount)
     }
 
     private fun cleanSharedPreferences() {
