@@ -15,6 +15,7 @@ package com.snowplowanalytics.core.tracker
 
 import android.content.Context
 import android.os.RemoteException
+import androidx.annotation.VisibleForTesting
 import com.android.installreferrer.api.InstallReferrerClient
 import com.android.installreferrer.api.InstallReferrerStateListener
 import com.android.installreferrer.api.InstallReferrerClient.InstallReferrerResponse
@@ -57,7 +58,14 @@ class InstallReferrerDetails(
                 return
             }
 
-            val referrerClient = InstallReferrerClient.newBuilder(context).build()
+            fetch(InstallReferrerClient.newBuilder(context).build(), callback)
+        }
+
+        @VisibleForTesting
+        internal fun fetch(
+            referrerClient: InstallReferrerClient,
+            callback: (installReferrer: InstallReferrerDetails?) -> Unit
+        ) {
             val connection = ReferrerConnection(
                 endConnection = { referrerClient.endConnection() },
                 callback = callback

@@ -13,9 +13,14 @@
 package com.snowplowanalytics.snowplow.event
 
 import android.content.Context
+import android.os.Bundle
+import android.os.RemoteException
 import androidx.preference.PreferenceManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.android.installreferrer.api.InstallReferrerClient
+import com.android.installreferrer.api.InstallReferrerStateListener
+import com.android.installreferrer.api.ReferrerDetails
 import com.snowplowanalytics.core.emitter.Executor
 import com.snowplowanalytics.core.tracker.InstallReferrerDetails
 import com.snowplowanalytics.core.tracker.ReferrerConnection
@@ -87,28 +92,52 @@ class ApplicationInstallEventTest {
     }
 
     @Test
-    fun testReferrerConnectionDeliversResultOnlyOnce() {
-        // the Play Store reconnects the service after its process restarts,
-        // which calls onInstallReferrerSetupFinished again
-        var callbackCount = 0
-        var endConnectionCount = 0
+    fun testFetchDeliversReferrerOnceWhenPlayStoreReconnects() {
+        val client = FakeInstallReferrerClient()
         val delivered = mutableListOf<InstallReferrerDetails?>()
-        val connection = ReferrerConnection(
-            endConnection = { endConnectionCount++ },
-            callback = { referrer ->
-                callbackCount++
-                delivered.add(referrer)
-            }
+
+        InstallReferrerDetails.fetch(client) { delivered.add(it) }
+
+        // Android rebinds the service each time the Play Store process restarts,
+        // and the library calls onInstallReferrerSetupFinished(OK) on every rebind
+        val listener = client.listener!!
+        repeat(3) {
+            listener.onInstallReferrerSetupFinished(InstallReferrerClient.InstallReferrerResponse.OK)
+        }
+
+        Assert.assertEquals(1, delivered.size)
+        val data = delivered.single()?.map?.get("data") as Map<*, *>
+        Assert.assertEquals("utm_source=test", data["installReferrer"])
+        Assert.assertEquals(1, client.endConnectionCount)
+    }
+
+    @Test
+    fun testFetchEndsConnectionWhenServiceUnavailable() {
+        val client = FakeInstallReferrerClient()
+        val delivered = mutableListOf<InstallReferrerDetails?>()
+
+        InstallReferrerDetails.fetch(client) { delivered.add(it) }
+        client.listener!!.onInstallReferrerSetupFinished(
+            InstallReferrerClient.InstallReferrerResponse.SERVICE_UNAVAILABLE
         )
-        val referrer = InstallReferrerDetails("utm_source=test", 1, 2, false)
+        client.listener!!.onInstallReferrerSetupFinished(InstallReferrerClient.InstallReferrerResponse.OK)
 
-        connection.finish(referrer)
-        connection.finish(referrer)
-        connection.finish(null)
+        Assert.assertEquals(listOf<InstallReferrerDetails?>(null), delivered)
+        Assert.assertEquals(1, client.endConnectionCount)
+    }
 
-        Assert.assertEquals(1, callbackCount)
-        Assert.assertEquals(1, endConnectionCount)
-        Assert.assertSame(referrer, delivered.single())
+    @Test
+    fun testFetchDeliversNullOnceWhenReadingReferrerFails() {
+        val client = FakeInstallReferrerClient(throwRemoteException = true)
+        val delivered = mutableListOf<InstallReferrerDetails?>()
+
+        InstallReferrerDetails.fetch(client) { delivered.add(it) }
+        repeat(2) {
+            client.listener!!.onInstallReferrerSetupFinished(InstallReferrerClient.InstallReferrerResponse.OK)
+        }
+
+        Assert.assertEquals(listOf<InstallReferrerDetails?>(null), delivered)
+        Assert.assertEquals(1, client.endConnectionCount)
     }
 
     @Test
@@ -141,4 +170,31 @@ class ApplicationInstallEventTest {
 
     private val context: Context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private class FakeInstallReferrerClient(
+        private val throwRemoteException: Boolean = false
+    ) : InstallReferrerClient() {
+        var listener: InstallReferrerStateListener? = null
+        var endConnectionCount = 0
+
+        override fun isReady(): Boolean = listener != null
+
+        override fun startConnection(listener: InstallReferrerStateListener) {
+            this.listener = listener
+        }
+
+        override fun endConnection() {
+            endConnectionCount++
+        }
+
+        override fun getInstallReferrer(): ReferrerDetails {
+            if (throwRemoteException) throw RemoteException("Play Store died")
+            val bundle = Bundle()
+            bundle.putString("install_referrer", "utm_source=test")
+            bundle.putLong("referrer_click_timestamp_seconds", 1)
+            bundle.putLong("install_begin_timestamp_seconds", 2)
+            bundle.putBoolean("google_play_instant", false)
+            return ReferrerDetails(bundle)
+        }
+    }
 }

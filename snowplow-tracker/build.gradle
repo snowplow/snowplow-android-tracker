@@ -109,6 +109,7 @@ dependencies {
     androidTestImplementation 'com.google.android.gms:play-services-analytics:18.0.3'
     androidTestImplementation 'com.squareup.okhttp3:mockwebserver3:5.2.0'
     androidTestImplementation "androidx.lifecycle:lifecycle-extensions:$project.archLifecycleVersion"
+    androidTestImplementation "com.android.installreferrer:installreferrer:2.2"
 }
 
 repositories {
