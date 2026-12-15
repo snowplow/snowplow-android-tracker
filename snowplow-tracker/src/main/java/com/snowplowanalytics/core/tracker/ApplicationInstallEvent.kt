@@ -13,12 +13,14 @@
 package com.snowplowanalytics.core.tracker
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.preference.PreferenceManager
 import com.snowplowanalytics.core.constants.TrackerConstants
 import com.snowplowanalytics.core.emitter.Executor
 import com.snowplowanalytics.core.utils.NotificationCenter.postNotification
 import com.snowplowanalytics.snowplow.event.AbstractSelfDescribing
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * An event tracked on the first launch of the app in case install autotracking is enabled.
@@ -36,16 +38,36 @@ class ApplicationInstallEvent : AbstractSelfDescribing() {
         private val TAG = ApplicationInstallEvent::class.java.simpleName
 
         /**
+         * Set once install tracking has started in this process. The `INSTALLED_BEFORE` flag is
+         * only saved after the asynchronous referrer fetch, so without this guard several trackers
+         * created at startup would all pass `isNewInstall` and each post an install event.
+         */
+        private val installTrackingStarted = AtomicBoolean(false)
+
+        @VisibleForTesting
+        internal var fetchReferrer: (Context, (InstallReferrerDetails?) -> Unit) -> Unit =
+            defaultFetchReferrer()
+
+        /**
          * Asynchronous function that tracks an `application_install` event if it wasn't tracked yet.
          * @param context the Android context
          */
         fun trackIfFirstLaunch(context: Context) {
             Executor.execute(TAG) {
-                if (isNewInstall(context)) {
+                if (isNewInstall(context) && installTrackingStarted.compareAndSet(false, true)) {
                     sendInstallEvent(context)
                 }
             }
         }
+
+        @VisibleForTesting
+        internal fun resetForTesting() {
+            installTrackingStarted.set(false)
+            fetchReferrer = defaultFetchReferrer()
+        }
+
+        private fun defaultFetchReferrer(): (Context, (InstallReferrerDetails?) -> Unit) -> Unit =
+            { context, callback -> InstallReferrerDetails.fetch(context, callback) }
 
         private fun isNewInstall(context: Context): Boolean {
             val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
@@ -57,7 +79,7 @@ class ApplicationInstallEvent : AbstractSelfDescribing() {
             val event = ApplicationInstallEvent()
 
             // add install referrer entity if available
-            InstallReferrerDetails.fetch(context) { referrer ->
+            fetchReferrer(context) { referrer ->
                 referrer?.let { event.entities.add(it) }
 
                 val notificationData: MutableMap<String, Any> = HashMap()

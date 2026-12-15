@@ -22,6 +22,7 @@ import com.android.installreferrer.api.InstallReferrerClient
 import com.android.installreferrer.api.InstallReferrerStateListener
 import com.android.installreferrer.api.ReferrerDetails
 import com.snowplowanalytics.core.emitter.Executor
+import com.snowplowanalytics.core.tracker.ApplicationInstallEvent
 import com.snowplowanalytics.core.tracker.InstallReferrerDetails
 import com.snowplowanalytics.core.tracker.ReferrerConnection
 import com.snowplowanalytics.snowplow.Snowplow.createTracker
@@ -29,10 +30,13 @@ import com.snowplowanalytics.snowplow.configuration.*
 import com.snowplowanalytics.snowplow.controller.TrackerController
 import com.snowplowanalytics.snowplow.network.HttpMethod
 import com.snowplowanalytics.snowplow.tracker.MockNetworkConnection
+import org.junit.After
 import org.junit.Assert
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class ApplicationInstallEventTest {
@@ -41,9 +45,32 @@ class ApplicationInstallEventTest {
     fun setUp() {
         cleanSharedPreferences()
         Executor.shutdown()
+        ApplicationInstallEvent.resetForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        ApplicationInstallEvent.resetForTesting()
     }
 
     // Tests
+    @Test
+    fun testStartsOneInstallTrackingRunWhenTrackersAreCreatedTogether() {
+        // the referrer callback is held back, so INSTALLED_BEFORE isn't saved
+        // while the second tracker checks whether this is a new install
+        val fetchCount = AtomicInteger(0)
+        val pendingCallbacks = CopyOnWriteArrayList<(InstallReferrerDetails?) -> Unit>()
+        ApplicationInstallEvent.fetchReferrer = { _, callback ->
+            fetchCount.incrementAndGet()
+            pendingCallbacks.add(callback)
+        }
+
+        ApplicationInstallEvent.trackIfFirstLaunch(context)
+        ApplicationInstallEvent.trackIfFirstLaunch(context)
+        Thread.sleep(1000)
+
+        Assert.assertEquals(1, fetchCount.get())
+    }
     @Test
     fun testTracksInstallEventOnFirstLaunch() {
         // plugin to check if event was tracked
