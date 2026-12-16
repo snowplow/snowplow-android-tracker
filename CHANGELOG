@@ -1,3 +1,7 @@
+Version 6.6.2 (2026-12-16)
+--------------------------
+Fix duplicate application_install events (#753)
+
 Version 6.6.1 (2026-11-17)
 --------------------------
 Require attribute key and identifier for Signals service reads (#751)
