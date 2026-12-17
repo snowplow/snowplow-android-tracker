@@ -5,55 +5,202 @@ on:
     tags:
     - '*.*.*'
 
+permissions: {}
+
 jobs:
-  deploy:
+  build:
+    # Runs project code and Gradle plugins, so it gets no publishing credentials.
     runs-on: macos-latest
+
+    permissions:
+      contents: read
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag against the project version
+        id: version
+        run: |
+          set -euo pipefail
+          tracker_version="$(cat VERSION)"
+          if [[ "$GITHUB_REF_NAME" != "$tracker_version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version in project ($tracker_version)"
+            exit 1
+          fi
+          echo "version=$tracker_version" >> "$GITHUB_OUTPUT"
+
+      - name: Configure JDK
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/wrapper-validation-action@b5418f5a58f5fd2eb486dd7efb368fe7be7eae45 # v2.1.3
+
+      - name: Build unsigned Maven files
+        run: ./gradlew assembleRelease publishReleasePublicationToStagingRepository
+
+      - name: Summarise the release for the approver
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          on_master=no
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then on_master=yes; fi
+          {
+            echo "## Release $VERSION"
+            echo "- Commit: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+            echo "- On master: $on_master"
+            echo
+            echo '```text'
+            (cd snowplow-tracker/build/staging && find . -type f \( -name '*.aar' -o -name '*.jar' -o -name '*.pom' -o -name '*.module' \) -exec shasum -a 256 {} +)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned Maven files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: maven-unsigned
+          path: snowplow-tracker/build/staging
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # Holds the signing key and the Maven Central token. Keep it free of checkouts,
+    # Gradle and third-party actions.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    environment: release
+    permissions: {}
+
+    steps:
+      - name: Download unsigned Maven files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: maven-unsigned
+          path: staging
+
+      - name: Sign and bundle
+        env:
+          SIGNING_KEY: ${{ secrets.SONA_PGP_SECRET }}
+          SIGNING_PASSPHRASE: ${{ secrets.SONA_PGP_PASSPHRASE }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="com/snowplowanalytics/snowplow-android-tracker/$VERSION"
+          base="snowplow-android-tracker-$VERSION"
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          gpg_signer() {
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 "$@" 3<<< "$SIGNING_PASSPHRASE"
+          }
+
+          gpg --batch --quiet --import <<< "$SIGNING_KEY"
+          fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
+          # gpg refuses to sign with a key past its expiry date, and the published copy of
+          # this key expired in 2023. This only changes the temporary keyring.
+          gpg_signer --quick-set-expire "$fingerprint" 1d
+
+          # Copy a fixed list, so nothing else from the build job gets signed or published.
+          mkdir -p "bundle/$dir"
+          for suffix in .aar .module .pom -javadoc.jar -sources.jar; do
+            file="bundle/$dir/$base$suffix"
+            cp "staging/$dir/$base$suffix" "$file"
+            gpg_signer --local-user "$fingerprint" --armor --detach-sign "$file"
+            gpg --batch --quiet --verify "$file.asc" "$file"
+            md5sum "$file" | cut -d' ' -f1 > "$file.md5"
+            sha1sum "$file" | cut -d' ' -f1 > "$file.sha1"
+          done
+          (cd bundle && zip -qr ../central-bundle.zip com)
+          unzip -l central-bundle.zip
+
+      - name: Publish to Maven Central
+        env:
+          SONA_USER: ${{ secrets.SONA_USER }}
+          SONA_PASS: ${{ secrets.SONA_PASS }}
+          VERSION: ${{ needs.build.outputs.version }}
+          CENTRAL_API: https://central.sonatype.com/api/v1/publisher
+          POLL_SECONDS: 20
+        run: |
+          set -euo pipefail
+          umask 077
+          token="$(printf '%s:%s' "$SONA_USER" "$SONA_PASS" | base64 -w0)"
+          echo "::add-mask::$token"
+          headers="$RUNNER_TEMP/central-headers"
+          echo "Authorization: Bearer $token" > "$headers"
+          trap 'rm -f "$headers"' EXIT
+
+          api() { curl --silent --show-error --fail-with-body --max-time 600 --header "@$headers" "$@"; }
+
+          # Waits for the deployment to reach one of the given states. Returns 1 on timeout.
+          wait_for() {
+            local timeout_seconds="$1" deadline response state
+            shift
+            deadline=$((SECONDS + timeout_seconds))
+            while (( SECONDS < deadline )); do
+              if response="$(api --request POST "$CENTRAL_API/status?id=$deployment")"; then
+                state="$(jq -r .deploymentState <<< "$response")"
+                echo "Deployment $deployment: $state"
+                if [[ "$state" == FAILED ]]; then
+                  echo "::error::Maven Central rejected the deployment"
+                  jq .errors <<< "$response"
+                  exit 1
+                fi
+                if [[ " $* " == *" $state "* ]]; then return 0; fi
+              fi
+              sleep "$POLL_SECONDS"
+            done
+            return 1
+          }
+
+          # USER_MANAGED stops after validation, so nothing is public until the request below.
+          deployment="$(api --request POST --form bundle=@central-bundle.zip \
+            "$CENTRAL_API/upload?publishingType=USER_MANAGED&name=snowplow-android-tracker-$VERSION")"
+
+          if ! wait_for 3600 VALIDATED; then
+            echo "::error::Deployment $deployment was not validated in time. Nothing was published."
+            exit 1
+          fi
+
+          if [[ "$VERSION" == *-rehearsal.* ]]; then
+            api --request DELETE "$CENTRAL_API/deployment/$deployment"
+            echo "Rehearsal passed validation and was dropped. Nothing was published."
+            exit 0
+          fi
+
+          api --request POST "$CENTRAL_API/deployment/$deployment"
+          if ! wait_for 3600 PUBLISHED; then
+            echo "::warning::Deployment $deployment is still publishing. Check https://central.sonatype.com/publishing/deployments"
+          fi
+
+  github-release:
+    needs: [build, publish]
+    if: ${{ !contains(needs.build.outputs.version, '-rehearsal.') }}
+    runs-on: ubuntu-24.04
 
     permissions:
       contents: write
 
-    env:
-      SONA_USER: ${{ secrets.SONA_USER }}
-      SONA_PASS: ${{ secrets.SONA_PASS }}
-      ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SONA_PGP_PASSPHRASE }}
-      ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SONA_PGP_SECRET }}
-
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Configure JDK
-        uses: actions/setup-java@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          distribution: 'temurin'
-          java-version: '21'
-          cache: 'gradle'
-
-      - name: Validate Gradle Wrapper
-        uses: gradle/wrapper-validation-action@v2
-
-      - name: Build
-        run: ./gradlew assembleRelease
-
-      - name: Get tag and tracker version information
-        id: version
-        run: |
-          echo "TAG_VERSION=${GITHUB_REF#refs/*/}" >> $GITHUB_OUTPUT
-          echo "TRACKER_VERSION=$(cat VERSION)" >> $GITHUB_OUTPUT
-
-      - name: Fail if version mismatch
-        if: ${{ steps.version.outputs.TAG_VERSION != steps.version.outputs.TRACKER_VERSION }}
-        run: |
-          echo "Tag version (${{ steps.version.outputs.TAG_VERSION }}) doesn't match version in project (${{ steps.version.outputs.TRACKER_VERSION }})"
-          exit 1
-
-      - name: Publish
-        run: ./gradlew publishToSonatype closeAndReleaseSonatypeStagingRepository
+          persist-credentials: false
 
       - name: Extract CHANGELOG entry for this version
-        id: changelog
         env:
-          VERSION: ${{ steps.version.outputs.TAG_VERSION }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           # Pull the section for this version: from `Version X.Y.Z (...)` up to
@@ -75,7 +222,8 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.TAG_VERSION }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           if gh release view "$VERSION" >/dev/null 2>&1; then
