@@ -350,7 +350,7 @@ object Snowplow {
     @Synchronized
     fun removeAllTrackers() {
         defaultServiceProvider = null
-        val serviceProviders: Collection<ServiceProvider?> = serviceProviderInstances.values
+        val serviceProviders: List<ServiceProvider?> = serviceProviderInstances.values.toList()
         serviceProviderInstances.clear()
         for (sp in serviceProviders) {
             sp?.shutdown()

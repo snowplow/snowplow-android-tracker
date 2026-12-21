@@ -16,6 +16,7 @@ import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.snowplowanalytics.core.tracker.ServiceProvider
+import com.snowplowanalytics.snowplow.Snowplow
 import com.snowplowanalytics.snowplow.configuration.Configuration
 import com.snowplowanalytics.snowplow.configuration.EmitterConfiguration
 import com.snowplowanalytics.snowplow.configuration.NetworkConfiguration
@@ -101,6 +102,39 @@ class ServiceProviderTest {
         provider.shutdown()
         tracker.namespace
         Assert.assertTrue(loggedError[0])
+    }
+
+    @Test
+    fun testRemoveAllTrackersShutsDownEveryTracker() {
+        val controllers = listOf("ns-remove-all-1", "ns-remove-all-2").map { ns ->
+            val networkConfig = NetworkConfiguration("com.acme", HttpMethod.POST)
+            networkConfig.networkConnection = MockNetworkConnection(HttpMethod.POST, 200)
+            val trackerConfig = TrackerConfiguration("appId").apply {
+                installAutotracking = false
+                lifecycleAutotracking = false
+                screenViewAutotracking = false
+                diagnosticAutotracking = false
+            }
+            Snowplow.createTracker(context, ns, networkConfig, trackerConfig)
+        }
+        val shutDownLogged = controllers.map { booleanArrayOf(false) }
+        controllers.forEachIndexed { i, controller ->
+            controller.loggerDelegate = object : LoggerDelegate {
+                override fun error(tag: String, msg: String) {
+                    if (msg.contains("Recreating tracker instance")) shutDownLogged[i][0] = true
+                }
+                override fun debug(tag: String, msg: String) {}
+                override fun verbose(tag: String, msg: String) {}
+            }
+        }
+
+        Snowplow.removeAllTrackers()
+
+        Assert.assertNull(Snowplow.getTracker("ns-remove-all-1"))
+        Assert.assertNull(Snowplow.getTracker("ns-remove-all-2"))
+        // accessing a shut down tracker logs the error, so every tracker must have been shut down
+        controllers.forEach { it.namespace }
+        shutDownLogged.forEach { Assert.assertTrue(it[0]) }
     }
 
     @Test
