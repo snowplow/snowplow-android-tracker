@@ -117,15 +117,14 @@ class ServiceProviderTest {
             }
             Snowplow.createTracker(context, ns, networkConfig, trackerConfig)
         }
-        val shutDownLogged = controllers.map { booleanArrayOf(false) }
-        controllers.forEachIndexed { i, controller ->
-            controller.loggerDelegate = object : LoggerDelegate {
-                override fun error(tag: String, msg: String) {
-                    if (msg.contains("Recreating tracker instance")) shutDownLogged[i][0] = true
-                }
-                override fun debug(tag: String, msg: String) {}
-                override fun verbose(tag: String, msg: String) {}
+        // Logger.delegate is global, so use a single delegate and count the errors
+        val shutDownLogged = java.util.concurrent.atomic.AtomicInteger(0)
+        controllers[0].loggerDelegate = object : LoggerDelegate {
+            override fun error(tag: String, msg: String) {
+                if (msg.contains("Recreating tracker instance")) shutDownLogged.incrementAndGet()
             }
+            override fun debug(tag: String, msg: String) {}
+            override fun verbose(tag: String, msg: String) {}
         }
 
         Snowplow.removeAllTrackers()
@@ -134,7 +133,8 @@ class ServiceProviderTest {
         Assert.assertNull(Snowplow.getTracker("ns-remove-all-2"))
         // accessing a shut down tracker logs the error, so every tracker must have been shut down
         controllers.forEach { it.namespace }
-        shutDownLogged.forEach { Assert.assertTrue(it[0]) }
+        Assert.assertEquals(2, shutDownLogged.get())
+        Snowplow.removeAllTrackers()
     }
 
     @Test
