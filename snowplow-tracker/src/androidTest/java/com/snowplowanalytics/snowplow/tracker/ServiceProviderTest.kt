@@ -119,7 +119,7 @@ class ServiceProviderTest {
         }
         // Logger.delegate is global, so use a single delegate and count the errors
         val shutDownLogged = java.util.concurrent.atomic.AtomicInteger(0)
-        controllers[0].loggerDelegate = object : LoggerDelegate {
+        val delegate = object : LoggerDelegate {
             override fun error(tag: String, msg: String) {
                 if (msg.contains("Recreating tracker instance")) shutDownLogged.incrementAndGet()
             }
@@ -132,7 +132,11 @@ class ServiceProviderTest {
         Assert.assertNull(Snowplow.getTracker("ns-remove-all-1"))
         Assert.assertNull(Snowplow.getTracker("ns-remove-all-2"))
         // accessing a shut down tracker logs the error, so every tracker must have been shut down
-        controllers.forEach { it.namespace }
+        // (recreating a tracker can reset the global delegate, so reinstall it before each access)
+        controllers.forEach {
+            it.loggerDelegate = delegate
+            it.namespace
+        }
         Assert.assertEquals(2, shutDownLogged.get())
         Snowplow.removeAllTrackers()
     }
