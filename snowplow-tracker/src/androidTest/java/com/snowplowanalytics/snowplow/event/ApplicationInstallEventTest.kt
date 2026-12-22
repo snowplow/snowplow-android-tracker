@@ -25,6 +25,7 @@ import com.snowplowanalytics.core.emitter.Executor
 import com.snowplowanalytics.core.tracker.ApplicationInstallEvent
 import com.snowplowanalytics.core.tracker.InstallReferrerDetails
 import com.snowplowanalytics.core.tracker.ReferrerConnection
+import com.snowplowanalytics.snowplow.Snowplow
 import com.snowplowanalytics.snowplow.Snowplow.createTracker
 import com.snowplowanalytics.snowplow.configuration.*
 import com.snowplowanalytics.snowplow.controller.TrackerController
@@ -71,6 +72,52 @@ class ApplicationInstallEventTest {
 
         Assert.assertEquals(1, fetchCount.get())
     }
+    @Test
+    fun testRemoveAllTrackersStopsRemovedTrackerTrackingInstall() {
+        // the referrer callback is held back so the install notification is delivered later
+        val pendingCallbacks = CopyOnWriteArrayList<(InstallReferrerDetails?) -> Unit>()
+        ApplicationInstallEvent.fetchReferrer = { _, callback -> pendingCallbacks.add(callback) }
+
+        val installCount = AtomicInteger(0)
+        val plugin = PluginConfiguration("installCounter")
+        plugin.afterTrack(listOf("iglu:com.snowplowanalytics.mobile/application_install/jsonschema/1-0-0")) {
+            installCount.incrementAndGet()
+        }
+        val namespace = "ns-remove-all-install"
+        val trackerConfiguration = TrackerConfiguration("appId").installAutotracking(true)
+        fun create(): TrackerController = createTracker(
+            context,
+            namespace = namespace,
+            network = NetworkConfiguration(MockNetworkConnection(HttpMethod.POST, 200)),
+            configurations = arrayOf(trackerConfiguration, plugin)
+        )
+
+        create()
+        waitFor { pendingCallbacks.size == 1 }
+
+        // remove the tracker, then reset the install state and create the same namespace again
+        Snowplow.removeAllTrackers()
+        cleanSharedPreferences()
+        ApplicationInstallEvent.resetForTesting()
+        ApplicationInstallEvent.fetchReferrer = { _, callback -> pendingCallbacks.add(callback) }
+        create()
+        waitFor { pendingCallbacks.size == 2 }
+
+        // deliver the new install notification: a removed tracker must not track it too
+        pendingCallbacks[1](null)
+        waitFor { installCount.get() >= 1 }
+        Thread.sleep(1000)
+
+        Assert.assertEquals(1, installCount.get())
+        Snowplow.removeAllTrackers()
+    }
+
+    private fun waitFor(timeoutMs: Long = 5000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!condition() && System.currentTimeMillis() < deadline) Thread.sleep(50)
+        Assert.assertTrue("Timed out waiting for condition", condition())
+    }
+
     @Test
     fun testTracksInstallEventOnFirstLaunch() {
         // plugin to check if event was tracked
