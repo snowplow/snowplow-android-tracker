@@ -5,7 +5,6 @@ apply plugin: 'jacoco'
 apply plugin: 'maven-publish'
 apply plugin: 'com.github.kt3k.coveralls'
 apply plugin: 'org.jetbrains.kotlin.android'
-apply plugin: 'signing'
 apply plugin: 'org.jetbrains.dokka'
 
 jacoco {
@@ -140,6 +139,13 @@ def dokkaJar = tasks.register("dokkaJar", Jar) {
 }
 
 publishing {
+    repositories {
+        // Signed and uploaded to Maven Central by .github/workflows/deploy.yml.
+        maven {
+            name = 'staging'
+            url = layout.buildDirectory.dir('staging')
+        }
+    }
     publications {
         register("release", MavenPublication) {
             println 'Publishing release:'
@@ -196,18 +202,5 @@ afterEvaluate {
         publishing.publications.named("release", MavenPublication) {
             from(releaseComponent)
         }
-    }
-}
-
-signing {
-    if (System.getenv('ORG_GRADLE_PROJECT_signingKey') && System.getenv('ORG_GRADLE_PROJECT_signingPassword')) {
-        println 'Found signing credentials. Signing...'
-        def signingKey = findProperty("signingKey")
-        def signingPassword = findProperty("signingPassword")
-        useInMemoryPgpKeys(signingKey, signingPassword)
-        sign(publishing.publications["release"])
-        println 'Used useInMemoryPgpKeys()'
-    } else {
-        println 'Signing credentials not found, skipping.'
     }
 }
