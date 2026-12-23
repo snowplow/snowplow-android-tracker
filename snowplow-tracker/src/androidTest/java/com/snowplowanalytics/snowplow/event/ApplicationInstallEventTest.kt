@@ -215,6 +215,23 @@ class ApplicationInstallEventTest {
     }
 
     @Test
+    fun testFetchDeliversEntityWithNullReferrerWhenInstallReferrerMissing() {
+        val client = FakeInstallReferrerClient(omitInstallReferrer = true)
+        val delivered = mutableListOf<InstallReferrerDetails?>()
+
+        InstallReferrerDetails.fetch(client) { delivered.add(it) }
+        repeat(2) {
+            client.listener!!.onInstallReferrerSetupFinished(InstallReferrerClient.InstallReferrerResponse.OK)
+        }
+
+        Assert.assertEquals(1, delivered.size)
+        val data = delivered.single()?.map?.get("data") as Map<*, *>
+        Assert.assertNull(data["installReferrer"])
+        Assert.assertEquals(false, data["googlePlayInstantParam"])
+        Assert.assertEquals(1, client.endConnectionCount)
+    }
+
+    @Test
     fun testReferrerConnectionDeliversResultWhenEndConnectionFails() {
         var callbackCount = 0
         val connection = ReferrerConnection(
@@ -246,7 +263,8 @@ class ApplicationInstallEventTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     private class FakeInstallReferrerClient(
-        private val throwRemoteException: Boolean = false
+        private val throwRemoteException: Boolean = false,
+        private val omitInstallReferrer: Boolean = false
     ) : InstallReferrerClient() {
         var listener: InstallReferrerStateListener? = null
         var endConnectionCount = 0
@@ -264,7 +282,7 @@ class ApplicationInstallEventTest {
         override fun getInstallReferrer(): ReferrerDetails {
             if (throwRemoteException) throw RemoteException("Play Store died")
             val bundle = Bundle()
-            bundle.putString("install_referrer", "utm_source=test")
+            if (!omitInstallReferrer) bundle.putString("install_referrer", "utm_source=test")
             bundle.putLong("referrer_click_timestamp_seconds", 1)
             bundle.putLong("install_begin_timestamp_seconds", 2)
             bundle.putBoolean("google_play_instant", false)

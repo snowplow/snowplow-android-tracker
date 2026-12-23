@@ -30,13 +30,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 
  * Schema: iglu:com.android.installreferrer.api/referrer_details/jsonschema/1-0-0
  *
- * @param installReferrer The referrer URL of the installed package
+ * @param installReferrer The referrer URL of the installed package (null if the Play Store doesn't provide it)
  * @param referrerClickTimestamp The timestamp when referrer click happens
  * @param installBeginTimestamp The timestamp when the app installation began
  * @param googlePlayInstantParam Boolean indicating if the user has interacted with the app's instant experience in the past 7 days
  */
 class InstallReferrerDetails(
-    installReferrer: String,
+    installReferrer: String?,
     referrerClickTimestamp: Long,
     installBeginTimestamp: Long,
     googlePlayInstantParam: Boolean
@@ -90,6 +90,9 @@ class InstallReferrerDetails(
                                 connection.finish(null)
                             } catch (_: NoSuchMethodError) {
                                 Logger.d(TAG, "Upgrade InstallReferrer package to v1.1 or higher to add the install referrer details entity.")
+                                connection.finish(null)
+                            } catch (e: Exception) {
+                                Logger.d(TAG, "Failed to read install referrer details: ${e.message}")
                                 connection.finish(null)
                             }
                         }
